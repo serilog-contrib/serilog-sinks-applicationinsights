@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using System.Diagnostics;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
 using Microsoft.ApplicationInsights;
@@ -102,9 +103,13 @@ public class ApplicationInsightsSink : ILogEventSink, IDisposable
 
             // if 'null' is returned (& we therefore there's nothing to track), the logEvent is basically skipped
             if (telemetries != null)
+            {
+                using var traceScope = TraceContextScope.Enter(GetTraceContext(logEvent));
+
                 foreach (var telemetry in telemetries)
                     if (telemetry != null)
                         TrackTelemetry(telemetry);
+            }
         }
         catch (TargetInvocationException targetInvocationException)
         {
@@ -119,6 +124,17 @@ public class ApplicationInsightsSink : ILogEventSink, IDisposable
     #endregion
 
     #region AI specific Helper methods
+
+    (ActivityTraceId TraceId, ActivitySpanId SpanId)? GetTraceContext(LogEvent logEvent)
+    {
+        if (_telemetryConverter is TelemetryConverterBase converter)
+            return converter.TryGetTraceContext(logEvent, out var traceId, out var spanId) ? (traceId, spanId) : null;
+
+        if (logEvent.TraceId is ActivityTraceId logEventTraceId)
+            return (logEventTraceId, logEvent.SpanId ?? default);
+
+        return null;
+    }
 
     /// <summary>
     ///     Hands over the <paramref name="telemetry" /> to the AI telemetry client.

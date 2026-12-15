@@ -42,7 +42,7 @@ public class EventTelemetryConverterTest : ApplicationInsightsTest
     public void TraceIdIsNullByDefault()
     {
         Logger.Information("Hello, {Name}!", "world");
-        Assert.Null(LastSubmittedEventTelemetry.Context.Operation.Id);
+        Assert.Null(LastTracked.TraceId);
     }
 
     [Fact]
@@ -51,7 +51,9 @@ public class EventTelemetryConverterTest : ApplicationInsightsTest
         using Activity activity = new("TestActivity");
         activity.Start();
         Logger.Information("Hello, {Name}!", "world");
-        Assert.Equal(activity.TraceId.ToHexString(), LastSubmittedEventTelemetry.Context.Operation.Id);
+        Assert.Equal(activity.TraceId, LastTracked.TraceId);
+        Assert.Equal(activity.SpanId, LastTracked.SpanId);
+        Assert.Same(activity, Activity.Current);
     }
 
     [Theory]
@@ -63,15 +65,29 @@ public class EventTelemetryConverterTest : ApplicationInsightsTest
         activity.Start();
         string operationId = Guid.NewGuid().ToString("N");
         Logger.Information(messageTemplate, operationId);
-        Assert.Equal(operationId, LastSubmittedEventTelemetry.Context.Operation.Id);
-        Assert.Null(LastSubmittedEventTelemetry.Context.Operation.ParentId);
+        Assert.Equal(operationId, LastTracked.TraceId?.ToHexString());
+        Assert.Same(activity, Activity.Current);
+    }
+
+    [Fact]
+    public void OperationIdThatIsNotATraceIdIsIgnored()
+    {
+        using Activity activity = new("TestActivity");
+        activity.Start();
+        Logger.Information("Hello, {OperationId}!", "not-a-trace-id");
+        Assert.Equal(activity.TraceId, LastTracked.TraceId);
     }
 
     [Fact]
     public void ParentSpanIdIsSet()
     {
-        Logger.Information("Test {ParentSpanId}", "parent123");
-        Assert.Equal("parent123", LastSubmittedEventTelemetry.Context.Operation.ParentId);
+        using Activity activity = new("TestActivity");
+        activity.Start();
+        string parentSpanId = ActivitySpanId.CreateRandom().ToHexString();
+        Logger.Information("Test {ParentSpanId}", parentSpanId);
+        Assert.Equal(activity.TraceId, LastTracked.TraceId);
+        Assert.Equal(parentSpanId, LastTracked.ParentSpanId?.ToHexString());
+        Assert.Same(activity, Activity.Current);
     }
 
     [Fact]

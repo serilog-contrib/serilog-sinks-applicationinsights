@@ -31,12 +31,14 @@ public abstract class TelemetryConverterBase : ITelemetryConverter
     public const string TelemetryPropertiesRenderedMessage = "RenderedMessage";
 
     /// <summary>
-    ///     Property that is included when in log context, will be pushed out as AI operation ID.
+    ///     Property that is included when in log context, will be pushed out as AI operation ID when it is a W3C trace
+    ///     id (32 hexadecimal digits). See <see cref="TryGetTraceContext" />.
     /// </summary>
     public const string OperationIdProperty = "OperationId";
 
     /// <summary>
-    ///     Property that is included when in log context, will be pushed out as AI parent span id.
+    ///     Property that is included when in log context, will be used as the span the telemetry belongs to when it is a
+    ///     W3C span id (16 hexadecimal digits). See <see cref="TryGetTraceContext" />.
     /// </summary>
     public const string ParentSpanIdProperty = "ParentSpanId";
 
@@ -78,11 +80,12 @@ public abstract class TelemetryConverterBase : ITelemetryConverter
     /// </summary>
     /// <param name="includeOperationIdPropertyAsTelemetryProperty">
     ///   if set to <c>true</c> the <see cref="OperationIdProperty" /> is added to the
-    ///   telemetry properties. Otherwise it is only set as <c>ITelemetry.Context.Operation.Id</c>.
+    ///   telemetry properties. Otherwise it is only used as the operation id (see <see cref="TryGetTraceContext" />).
     /// </param>
     /// <param name="includeParentSpanIdPropertyAsTelemetryProperty">
     ///   if set to <c>true</c> the <see cref="ParentSpanIdProperty" /> is added to the
-    ///   telemetry properties. Otherwise it is only set as <c>ITelemetry.Context.Operation.ParentId</c>.
+    ///   telemetry properties. Otherwise it is only used as the span the telemetry belongs to
+    ///   (see <see cref="TryGetTraceContext" />).
     /// </param>
     /// <param name="includeOperationNamePropertyAsTelemetryProperty">
     ///   if set to <c>true</c> the <see cref="OperationNameProperty" /> is added to the
@@ -211,17 +214,83 @@ public abstract class TelemetryConverterBase : ITelemetryConverter
         ForwardSimpleProperties(logEvent, telemetryProperties, baggageWasForwarded);
     }
 
+    /// <summary>
+    ///     Gets the trace the <paramref name="logEvent" />'s telemetry belongs to. Application Insights 3 takes a
+    ///     telemetry item's operation id and parent id from <see cref="Activity.Current" /> when it is tracked, so the
+    ///     sink makes this trace current around the call whenever it differs from the current one.
+    /// </summary>
+    /// <remarks>
+    ///     The trace id is the <see cref="OperationIdProperty" /> when that is a W3C trace id (32 hexadecimal digits),
+    ///     otherwise <see cref="LogEvent.TraceId" />. The span id is the <see cref="ParentSpanIdProperty" /> when that is a
+    ///     W3C span id (16 hexadecimal digits), otherwise <see cref="LogEvent.SpanId" /> when the trace is the log event's
+    ///     own. Override this to take the trace from elsewhere.
+    /// </remarks>
+    /// <param name="logEvent">The log event.</param>
+    /// <param name="traceId">The trace id.</param>
+    /// <param name="spanId">The span id, or <c>default</c> when it is not known.</param>
+    /// <returns><c>true</c> when the log event belongs to a trace.</returns>
+    public virtual bool TryGetTraceContext(LogEvent logEvent, out ActivityTraceId traceId, out ActivitySpanId spanId)
+    {
+        if (logEvent == null) throw new ArgumentNullException(nameof(logEvent));
+
+        spanId = default;
+
+        if (TryGetOperationIdFromLogEvent(logEvent, out var operationId) && TryParseTraceId(operationId, out var propertyTraceId))
+            traceId = propertyTraceId;
+        else if (logEvent.TraceId is ActivityTraceId logEventTraceId)
+            traceId = logEventTraceId;
+        else
+        {
+            traceId = default;
+            return false;
+        }
+
+        if (TryGetParentSpanIdFromLogEvent(logEvent, out var parentSpanId) && TryParseSpanId(parentSpanId, out var propertySpanId))
+            spanId = propertySpanId;
+        else if (logEvent.TraceId == traceId && logEvent.SpanId is ActivitySpanId logEventSpanId)
+            spanId = logEventSpanId;
+
+        return true;
+    }
+
+    static bool TryParseTraceId(string value, out ActivityTraceId traceId)
+    {
+        traceId = default;
+        if (!IsW3CId(value, 32)) return false;
+
+        traceId = ActivityTraceId.CreateFromString(value.ToLowerInvariant().AsSpan());
+        return true;
+    }
+
+    static bool TryParseSpanId(string value, out ActivitySpanId spanId)
+    {
+        spanId = default;
+        if (!IsW3CId(value, 16)) return false;
+
+        spanId = ActivitySpanId.CreateFromString(value.ToLowerInvariant().AsSpan());
+        return true;
+    }
+
+    // W3C trace context ids are lowercase hex and never all zeros; uppercase is accepted and lowered.
+    static bool IsW3CId(string value, int length)
+    {
+        if (value == null || value.Length != length) return false;
+
+        var allZeros = true;
+        foreach (var c in value)
+        {
+            var isHex = c is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F';
+            if (!isHex) return false;
+            if (c != '0') allZeros = false;
+        }
+
+        return !allZeros;
+    }
+
     private void PopulateTelemetryFromLogEvent(LogEvent logEvent, ITelemetry telemetry)
     {
-        // Operation.Id (TraceId)
-        if (TryGetOperationIdFromLogEvent(logEvent, out var operationId))
-            telemetry.Context.Operation.Id = operationId;
-        else if (logEvent.TraceId is ActivityTraceId traceId)
-            telemetry.Context.Operation.Id = traceId.ToHexString();
-
-        // Operation.ParentId (ParentSpanId)
-        if (TryGetParentSpanIdFromLogEvent(logEvent, out var parentSpanId))
-            telemetry.Context.Operation.ParentId = parentSpanId;
+        // The operation id and parent id are not set here: Application Insights 3 takes them from
+        // Activity.Current when the telemetry is tracked (see TryGetTraceContext).
 
         // Operation.Name (OperationName)
         if (TryGetOperationNameFromLogEvent(logEvent, out var operationName))

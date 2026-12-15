@@ -9,6 +9,26 @@ Serilog `LogEvent` messages to Application Insights as either `EventTelemetry` o
 dotnet add package Serilog.Sinks.ApplicationInsights
 ```
 
+## Version 6 and Application Insights 3
+
+Version 6 of this sink uses `Microsoft.ApplicationInsights` 3.x (3.2 or later); keep to version 5 of the sink with
+Application Insights 2.x. Application Insights 3 sends telemetry through OpenTelemetry, which changes the following:
+
+- **The operation id and parent id come from the current `Activity`.** Application Insights 3 no longer lets them be set
+  on a telemetry item, so the sink makes the log event's trace current while it tracks the event's telemetry. An event
+  written inside the activity it belongs to, the usual case, keeps its exact operation id and parent id. One that reaches
+  the sink later (behind an async or batching wrapper), or whose `OperationId` property names another trace, keeps its
+  operation id; its parent id becomes a new span under the original one.
+- **`OperationId` and `ParentSpanId` set the trace only when they are W3C ids** (32 and 16 hexadecimal digits). Other
+  values are ignored for it, and are still forwarded as properties when the converter is set to include them.
+- **`TelemetryConfiguration.Active` no longer exists.** The overloads that used it fall back to
+  `TelemetryConfiguration.CreateDefault()`, a configuration shared by the whole process. Prefer passing your
+  application's own configuration.
+- **A telemetry item's timestamp is not used.** Application Insights 3 stamps telemetry when it is tracked.
+
+A custom converter that set `Context.Operation.Id` or `Context.Operation.ParentId` should override
+`TryGetTraceContext` instead (see [Customizing](#customizing)).
+
 ## Configuring
 
 The recommended way to configure the sink is to reuse the `TelemetryConfiguration` (or `TelemetryClient`) already configured by your application (for example via dependency injection in ASP.NET Core, Azure Functions, Worker Services).
@@ -31,7 +51,8 @@ Log.Logger = new LoggerConfiguration()
     .CreateLogger();
 ```
 
-Legacy: some older application types used `TelemetryConfiguration.Active`. This is not recommended on modern .NET and may be deprecated depending on the Application Insights SDK version.
+Without either, the sink uses `TelemetryConfiguration.CreateDefault()`, the process-wide default configuration, which
+reads its connection string from the `APPLICATIONINSIGHTS_CONNECTION_STRING` environment variable.
 
 > You can also pass an *instrumentation key* and this sink will create a new `TelemetryConfiguration` based on it,
 > however it's actively discouraged compared to using already initialised telemetry configuration, as your telemetry
@@ -41,11 +62,11 @@ Legacy: some older application types used `TelemetryConfiguration.Active`. This 
 **Note:** Whether you choose `Events` or `Traces`, if the LogEvent contains any exceptions it will always be sent
 as `ExceptionTelemetry`.
 
-### `TelemetryConfiguration.Active` is deprecated in the App Insights SDK for .NET Core, what do I do?
+### Using the application's `TelemetryConfiguration`
 
-The
-singleton [`TelemetryConfiguration.Active` has been deprecated in the Application Insights SDK on .NET Core in favor of dependency injection pattern](https://github.com/microsoft/ApplicationInsights-dotnet/issues/1152)
-.
+The singleton `TelemetryConfiguration.Active` was
+[deprecated in favour of dependency injection](https://github.com/microsoft/ApplicationInsights-dotnet/issues/1152), and
+Application Insights 3 removed it.
 
 Therefore, now we need to pass in the `TelemetryConfiguration` instance that was added either
 by `services.AddApplicationInsightsTelemetryWorkerService()` (if you're developing
@@ -152,9 +173,8 @@ By default, trace telemetry submits:
 
 - **rendered message** in trace's standard *message* property.
 - **severity** in trace's standard *severityLevel* property.
-- **timestamp** in trace's standard *timestamp* property.
-- **operation id** from `OperationId` property, or the `LogEvent.TraceId` property.
-- **operation parent id** from `ParentSpanId` property.
+- **operation id** from `OperationId` property, or the `LogEvent.TraceId` property (see [Including Operation Id](#including-operation-id)).
+- **operation parent id** from `ParentSpanId` property, or the `LogEvent.SpanId` property.
 - **operation name** from `OperationName` property.
 - **component version** from `Version` property.
 - **messageTemplate** in *customDimensions*.
@@ -164,9 +184,8 @@ Event telemetry submits:
 
 - **message template** as *event name*.
 - **renderedMessage** in *customDimensions*.
-- **timestamp** in event's standard *timestamp* property.
 - **operation id** from `OperationId` property, or the `LogEvent.TraceId` property.
-- **operation parent id** from `ParentSpanId` property.
+- **operation parent id** from `ParentSpanId` property, or the `LogEvent.SpanId` property.
 - **operation name** from `OperationName` property.
 - **component version** from `Version` property.
 - **custom log properties** as *customDimensions*.
@@ -175,9 +194,8 @@ Exception telemetry submits:
 
 - **exception** as standard AI exception.
 - **severity** in trace's standard *severityLevel* property.
-- **timestamp** in trace's standard *timestamp* property.
 - **operation id** from `OperationId` property, or the `LogEvent.TraceId` property.
-- **operation parent id** from `ParentSpanId` property.
+- **operation parent id** from `ParentSpanId` property, or the `LogEvent.SpanId` property.
 - **operation name** from `OperationName` property.
 - **component version** from `Version` property.
 - **custom log properties** as *customDimensions*.
@@ -242,6 +260,20 @@ Log.Logger = new LoggerConfiguration()
 
 private class CustomConverter : TraceTelemetryConverter
 {
+    // Application Insights 3 takes the operation id and parent id from the current Activity, so a converter
+    // chooses them here rather than on the telemetry's context.
+    public override bool TryGetTraceContext(LogEvent logEvent, out ActivityTraceId traceId, out ActivitySpanId spanId)
+    {
+        if (logEvent.Properties.TryGetValue("RequestTraceId", out var value))
+        {
+            traceId = ActivityTraceId.CreateFromString(value.ToString().Trim('"').AsSpan());
+            spanId = default;
+            return true;
+        }
+
+        return base.TryGetTraceContext(logEvent, out traceId, out spanId);
+    }
+
     public override IEnumerable<ITelemetry> Convert(LogEvent logEvent, IFormatProvider formatProvider)
     {
         // first create a default TraceTelemetry using the sink's default logic
@@ -253,21 +285,11 @@ private class CustomConverter : TraceTelemetryConverter
             {
                 telemetry.Context.User.Id = logEvent.Properties["UserId"].ToString();
             }
-            // post-process the telemetry's context to contain the operation id
-            if (logEvent.Properties.ContainsKey("OperationId"))
-            {
-                telemetry.Context.Operation.Id = logEvent.Properties["OperationId"].ToString();
-            }
-            // post-process the telemetry's context to contain the operation parent id
-            if (logEvent.Properties.ContainsKey("ParentSpanId"))
-            {
-                telemetry.Context.Operation.ParentId = logEvent.Properties["ParentSpanId"].ToString();
-            }
             // typecast to ISupportProperties so you can manipulate the properties as desired
             ISupportProperties propTelemetry = (ISupportProperties)telemetry;
 
             // find redundant properties
-            var removeProps = new[] { "UserId", "ParentSpanId", "OperationId" };
+            var removeProps = new[] { "UserId", "RequestTraceId" };
             removeProps = removeProps.Where(prop => propTelemetry.Properties.ContainsKey(prop)).ToArray();
 
             foreach (var prop in removeProps)
@@ -321,8 +343,10 @@ You can control when AI shall flush its messages, for example when your applicat
 // private TelemetryClient _telemetryClient;
 
 // ...
-var telemetryConfiguration = TelemetryConfiguration.CreateDefault();
-telemetryConfiguration.ConnectionString = "<your Application Insights connection string>";
+var telemetryConfiguration = new TelemetryConfiguration
+{
+    ConnectionString = "<your Application Insights connection string>"
+};
 
 _telemetryClient = new TelemetryClient(telemetryConfiguration);
 ```
@@ -356,10 +380,15 @@ System.Threading.Thread.Sleep(1000);
 
 Application Insight's operation id is set from the following sources in order of precedence:
 
-1. `OperationId` LogEvent property
+1. `OperationId` LogEvent property, when it is a W3C trace id (32 hexadecimal digits)
 2. `TraceId` LogEvent property
 
-This can be set like so:
+Application Insights 3 reads the operation id from the current `Activity`, so the sink makes this trace current while
+it tracks the event's telemetry, and restores the previous activity afterwards. The `ParentSpanId` property, when it is a
+W3C span id, likewise sets the span the telemetry belongs to. Override `TryGetTraceContext` on your converter to take
+the trace from elsewhere.
+
+The `OperationId` property can be set like so:
 
 ```csharp
 
@@ -388,16 +417,16 @@ The following `LogEvent` properties are mapped to Application Insights telemetry
 
 | LogEvent Property | Application Insights Telemetry | Notes |
 |-------------------|---------------------------------|-------|
-| `TraceId` | `Context.Operation.Id` | From TraceId captured in LogEvent |
-| `SpanId` | `Id` (for Request/Dependency telemetry) | From SpanId captured in LogEvent |
-| `ParentSpanId` | `Context.Operation.ParentId` | |
+| `TraceId` | operation id | From TraceId captured in LogEvent |
+| `SpanId` | parent id; `Id` for Request/Dependency telemetry | From SpanId captured in LogEvent |
+| `ParentSpanId` | parent id | Overrides SpanId when it is a W3C span id |
 | `OperationName` | `Context.Operation.Name` | |
-| `OperationId` | `Context.Operation.Id` | Overrides TraceId |
+| `OperationId` | operation id | Overrides TraceId when it is a W3C trace id |
 | `Version` | `Context.Component.Version` | |
 
 If present, `Baggage` is forwarded to Application Insights custom dimensions (`telemetry.Properties`).
 
-Precedence for `Context.Operation.Id`: `OperationId` property > `TraceId` property (when both `OperationId` and `TraceId` properties are absent).
+The operation id and parent id are applied through the current `Activity` (see [Including Operation Id](#including-operation-id)).
 
 ### Enriching from `Activity` (explicit opt-in)
 

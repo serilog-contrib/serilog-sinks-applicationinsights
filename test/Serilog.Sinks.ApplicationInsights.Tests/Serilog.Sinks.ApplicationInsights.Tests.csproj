@@ -10,6 +10,10 @@
 
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.0.1"/>
+    <PackageReference Include="OpenTelemetry.Exporter.InMemory" Version="1.18.0"/>
+    <!-- Microsoft.ApplicationInsights 3.2.0 brings System.Text.Json 10.0.10, which has two high-severity
+         advisories (GHSA-jhxf-6qff-p2jg, GHSA-mr7c-36pq-2g89) that fail the build here; 10.0.16 fixes both. -->
+    <PackageReference Include="System.Text.Json" Version="10.0.16"/>
     <PackageReference Include="xunit" Version="2.9.3"/>
     <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5">
       <PrivateAssets>all</PrivateAssets>
