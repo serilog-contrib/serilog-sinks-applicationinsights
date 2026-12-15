@@ -271,10 +271,11 @@ public abstract class TelemetryConverterBase : ITelemetryConverter
         return true;
     }
 
-    // W3C trace context ids are lowercase hex and never all zeros; uppercase is accepted and lowered.
+    // W3C trace context ids are lowercase hex and never all zeros; uppercase is accepted and lowered. The value comes
+    // from TryGetPropertyFromLogEventIgnoreCase, which never returns an empty one.
     static bool IsW3CId(string value, int length)
     {
-        if (value == null || value.Length != length) return false;
+        if (value.Length != length) return false;
 
         var allZeros = true;
         foreach (var c in value)

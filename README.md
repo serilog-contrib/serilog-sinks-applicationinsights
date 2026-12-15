@@ -21,9 +21,17 @@ Application Insights 2.x. Application Insights 3 sends telemetry through OpenTel
   operation id; its parent id becomes a new span under the original one.
 - **`OperationId` and `ParentSpanId` set the trace only when they are W3C ids** (32 and 16 hexadecimal digits). Other
   values are ignored for it, and are still forwarded as properties when the converter is set to include them.
+- **Give the sink a configuration of its own when Serilog is your app's logging provider** (`UseSerilog`, or a
+  `SerilogLoggerProvider`): use the connection string overload, not the app's DI `TelemetryClient` or
+  `TelemetryConfiguration`. Application Insights 3's DI `TelemetryClient` writes traces through the host's
+  `ILoggerFactory`, which is then Serilog's, so the sink's telemetry would come back into Serilog. A client made from the
+  DI `TelemetryConfiguration` before the host has built it throws, and resolving either inside `UseSerilog`'s services
+  callback never returns. Logs still join their request's operation: the trace comes from `Activity.Current`, which the
+  whole process shares.
 - **`TelemetryConfiguration.Active` no longer exists.** The overloads that used it fall back to
-  `TelemetryConfiguration.CreateDefault()`, a configuration shared by the whole process. Prefer passing your
-  application's own configuration.
+  `TelemetryConfiguration.CreateDefault()`, a configuration shared by the whole process. Application Insights 3 needs a
+  connection string for it, set on it or in the `APPLICATIONINSIGHTS_CONNECTION_STRING` environment variable; without
+  one, creating the logger throws.
 - **A telemetry item's timestamp is not used.** Application Insights 3 stamps telemetry when it is tracked.
 
 A custom converter that set `Context.Operation.Id` or `Context.Operation.ParentId` should override
@@ -31,17 +39,8 @@ A custom converter that set `Context.Operation.Id` or `Context.Operation.ParentI
 
 ## Configuring
 
-The recommended way to configure the sink is to reuse the `TelemetryConfiguration` (or `TelemetryClient`) already configured by your application (for example via dependency injection in ASP.NET Core, Azure Functions, Worker Services).
-
-```csharp
-Log.Logger = new LoggerConfiguration()
-    .WriteTo.ApplicationInsights(
-        telemetryConfiguration, // from DI (recommended)
-        TelemetryConverter.Traces)
-    .CreateLogger();
-```
-
-If you don't have an existing `TelemetryConfiguration` (uncommon), you can use the connection string overload:
+Give the sink your Application Insights connection string. The sink then has a `TelemetryConfiguration` of its own,
+and its logs still join the operation of the request they were written in.
 
 ```csharp
 Log.Logger = new LoggerConfiguration()
@@ -51,44 +50,29 @@ Log.Logger = new LoggerConfiguration()
     .CreateLogger();
 ```
 
+A `TelemetryConfiguration` or `TelemetryClient` can be passed instead. In an application that uses Serilog as its
+logging provider, do not pass the ones Application Insights registers in dependency injection (see
+[Version 6 and Application Insights 3](#version-6-and-application-insights-3)).
+
 Without either, the sink uses `TelemetryConfiguration.CreateDefault()`, the process-wide default configuration, which
 reads its connection string from the `APPLICATIONINSIGHTS_CONNECTION_STRING` environment variable.
-
-> You can also pass an *instrumentation key* and this sink will create a new `TelemetryConfiguration` based on it,
-> however it's actively discouraged compared to using already initialised telemetry configuration, as your telemetry
-> won't
-> be properly correlated.
 
 **Note:** Whether you choose `Events` or `Traces`, if the LogEvent contains any exceptions it will always be sent
 as `ExceptionTelemetry`.
 
-### Using the application's `TelemetryConfiguration`
+### In an ASP.NET Core or worker application
 
-The singleton `TelemetryConfiguration.Active` was
-[deprecated in favour of dependency injection](https://github.com/microsoft/ApplicationInsights-dotnet/issues/1152), and
-Application Insights 3 removed it.
+With `services.AddApplicationInsightsTelemetry()` (an
+[ASP.NET Core application](https://docs.microsoft.com/en-us/azure/azure-monitor/app/asp-net-core)) or
+`services.AddApplicationInsightsTelemetryWorkerService()` (a
+[non-HTTP application](https://docs.microsoft.com/en-us/azure/azure-monitor/app/worker-service)) collecting requests and
+dependencies, give the sink the same connection string. Its logs are correlated with that telemetry through
+`Activity.Current`, so it does not need the application's `TelemetryClient`.
 
-Therefore, now we need to pass in the `TelemetryConfiguration` instance that was added either
-by `services.AddApplicationInsightsTelemetryWorkerService()` (if you're developing
-a [non-http application](https://docs.microsoft.com/en-us/azure/azure-monitor/app/worker-service))
-or `services.AddApplicationInsightsTelemetry()` (if you're developing
-an [ASP.Net Core application](https://docs.microsoft.com/en-us/azure/azure-monitor/app/asp-net-core)) during Startup
-in `ConfigureServices`.
-
-```csharp
-Log.Logger = new LoggerConfiguration()
-    .WriteTo.ApplicationInsights(
-        serviceProvider.GetRequiredService<TelemetryConfiguration>(),
-        TelemetryConverter.Traces)
-    .CreateLogger();
-```
-
-However, you probably want to setup your Logger as close to the entry point of your application as possible, so that any
-startup errors can be caught and properly logged. The problem is that now we're in a chicken-and-egg situation: we want
-to setup the logger early, but we need the `TelemetryConfiguration` which still haven't been added to our DI container.
-
-Luckily [from version 4.0.x of the `Serilog.Extensions.Hosting` we have the possibility to configure a bootstrap logger](https://nblumhardt.com/2020/10/bootstrap-logger/)
-to capture early errors, and then change it using DI-dependent services once they are configured.
+You probably want to set up your logger as close to the entry point of your application as possible, so that start-up
+errors are caught and logged.
+[`Serilog.Extensions.Hosting` can configure a bootstrap logger](https://nblumhardt.com/2020/10/bootstrap-logger/)
+to capture early errors, and then replace it once the host's configuration is available.
 
 ```csharp
 // dotnet add package Serilog.Extensions.Hosting
@@ -119,15 +103,13 @@ public static class Program
         Host.CreateDefaultBuilder(args)
             .UseSerilog((context, services, loggerConfiguration) => loggerConfiguration
                 .WriteTo.ApplicationInsights(
-                    services.GetRequiredService<TelemetryConfiguration>(),
+                    context.Configuration["ApplicationInsights:ConnectionString"],
                     TelemetryConverter.Traces))
             .ConfigureWebHostDefaults(webBuilder => { webBuilder.UseStartup<Startup>(); });
 }
 ```
 
 ### Configuring with `ReadFrom.Configuration()`
-
-Configuring in code, as shown above, is recommended because the existing `TelemetryClient` can be injected.
 
 The following configuration shows how to create an ApplicationInsights sink
 with [ReadFrom.Configuration(configuration)](https://github.com/serilog/serilog-settings-configuration).
@@ -470,9 +452,10 @@ the [original documentation](https://docs.microsoft.com/en-us/azure/azure-functi
 enable it.
 
 This sink can enrich AI messages, preserving *operation_Id* and other context information which is *already provided by
-functions runtime*. The easiest way to configure Serilog in this case is to use the injected **TelemetryClient** which
-should be automatically configured by the environment through the **APPLICATIONINSIGHTS_CONNECTION_STRING** appsetting.
-You can, for instance, initialise logging in the static constructor:
+functions runtime*, since the trace comes from `Activity.Current`. Give the sink the connection string from the
+**APPLICATIONINSIGHTS_CONNECTION_STRING** app setting. With Application Insights 3, do not use the injected
+`TelemetryClient` here: it writes traces through the `ILoggerFactory` this provider joins, so they would come back into
+Serilog (see [Version 6 and Application Insights 3](#version-6-and-application-insights-3)).
 
 ```csharp
 [assembly: FunctionsStartup(typeof(MyFunctions.Startup))]
@@ -486,7 +469,9 @@ namespace MyFunctions
             {
                 Log.Logger = new LoggerConfiguration()
                     .Enrich.FromLogContext()
-                    .WriteTo.ApplicationInsights(sp.GetRequiredService<TelemetryClient>(), TelemetryConverter.Traces)
+                    .WriteTo.ApplicationInsights(
+                        Environment.GetEnvironmentVariable("APPLICATIONINSIGHTS_CONNECTION_STRING"),
+                        TelemetryConverter.Traces)
                     .CreateLogger();
                 return new SerilogLoggerProvider(Log.Logger, true);
             });
