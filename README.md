@@ -9,19 +9,38 @@ Serilog `LogEvent` messages to Application Insights as either `EventTelemetry` o
 dotnet add package Serilog.Sinks.ApplicationInsights
 ```
 
+## Version 6 and Application Insights 3
+
+Version 6 of this sink uses `Microsoft.ApplicationInsights` 3.x (3.2 or later); keep to version 5 of the sink with
+Application Insights 2.x. Application Insights 3 sends telemetry through OpenTelemetry, which changes the following:
+
+- **The operation id and parent id come from the current `Activity`.** Application Insights 3 no longer lets them be set
+  on a telemetry item, so the sink makes the log event's trace current while it tracks the event's telemetry. An event
+  written inside the activity it belongs to, the usual case, keeps its exact operation id and parent id. One that reaches
+  the sink later (behind an async or batching wrapper), or whose `OperationId` property names another trace, keeps its
+  operation id; its parent id becomes a new span under the original one.
+- **`OperationId` and `ParentSpanId` set the trace only when they are W3C ids** (32 and 16 hexadecimal digits). Other
+  values are ignored for it, and are still forwarded as properties when the converter is set to include them.
+- **Give the sink a configuration of its own when Serilog is your app's logging provider** (`UseSerilog`, or a
+  `SerilogLoggerProvider`): use the connection string overload, not the app's DI `TelemetryClient` or
+  `TelemetryConfiguration`. Application Insights 3's DI `TelemetryClient` writes traces through the host's
+  `ILoggerFactory`, which is then Serilog's, so the sink's telemetry would come back into Serilog. A client made from the
+  DI `TelemetryConfiguration` before the host has built it throws, and resolving either inside `UseSerilog`'s services
+  callback never returns. Logs still join their request's operation: the trace comes from `Activity.Current`, which the
+  whole process shares.
+- **`TelemetryConfiguration.Active` no longer exists.** The overloads that used it fall back to
+  `TelemetryConfiguration.CreateDefault()`, a configuration shared by the whole process. Application Insights 3 needs a
+  connection string for it, set on it or in the `APPLICATIONINSIGHTS_CONNECTION_STRING` environment variable; without
+  one, creating the logger throws.
+- **A telemetry item's timestamp is not used.** Application Insights 3 stamps telemetry when it is tracked.
+
+A custom converter that set `Context.Operation.Id` or `Context.Operation.ParentId` should override
+`TryGetTraceContext` instead (see [Customizing](#customizing)).
+
 ## Configuring
 
-The recommended way to configure the sink is to reuse the `TelemetryConfiguration` (or `TelemetryClient`) already configured by your application (for example via dependency injection in ASP.NET Core, Azure Functions, Worker Services).
-
-```csharp
-Log.Logger = new LoggerConfiguration()
-    .WriteTo.ApplicationInsights(
-        telemetryConfiguration, // from DI (recommended)
-        TelemetryConverter.Traces)
-    .CreateLogger();
-```
-
-If you don't have an existing `TelemetryConfiguration` (uncommon), you can use the connection string overload:
+Give the sink your Application Insights connection string. The sink then has a `TelemetryConfiguration` of its own,
+and its logs still join the operation of the request they were written in.
 
 ```csharp
 Log.Logger = new LoggerConfiguration()
@@ -31,43 +50,29 @@ Log.Logger = new LoggerConfiguration()
     .CreateLogger();
 ```
 
-Legacy: some older application types used `TelemetryConfiguration.Active`. This is not recommended on modern .NET and may be deprecated depending on the Application Insights SDK version.
+A `TelemetryConfiguration` or `TelemetryClient` can be passed instead. In an application that uses Serilog as its
+logging provider, do not pass the ones Application Insights registers in dependency injection (see
+[Version 6 and Application Insights 3](#version-6-and-application-insights-3)).
 
-> You can also pass an *instrumentation key* and this sink will create a new `TelemetryConfiguration` based on it,
-> however it's actively discouraged compared to using already initialised telemetry configuration, as your telemetry
-> won't
-> be properly correlated.
+Without either, the sink uses `TelemetryConfiguration.CreateDefault()`, the process-wide default configuration, which
+reads its connection string from the `APPLICATIONINSIGHTS_CONNECTION_STRING` environment variable.
 
 **Note:** Whether you choose `Events` or `Traces`, if the LogEvent contains any exceptions it will always be sent
 as `ExceptionTelemetry`.
 
-### `TelemetryConfiguration.Active` is deprecated in the App Insights SDK for .NET Core, what do I do?
+### In an ASP.NET Core or worker application
 
-The
-singleton [`TelemetryConfiguration.Active` has been deprecated in the Application Insights SDK on .NET Core in favor of dependency injection pattern](https://github.com/microsoft/ApplicationInsights-dotnet/issues/1152)
-.
+With `services.AddApplicationInsightsTelemetry()` (an
+[ASP.NET Core application](https://docs.microsoft.com/en-us/azure/azure-monitor/app/asp-net-core)) or
+`services.AddApplicationInsightsTelemetryWorkerService()` (a
+[non-HTTP application](https://docs.microsoft.com/en-us/azure/azure-monitor/app/worker-service)) collecting requests and
+dependencies, give the sink the same connection string. Its logs are correlated with that telemetry through
+`Activity.Current`, so it does not need the application's `TelemetryClient`.
 
-Therefore, now we need to pass in the `TelemetryConfiguration` instance that was added either
-by `services.AddApplicationInsightsTelemetryWorkerService()` (if you're developing
-a [non-http application](https://docs.microsoft.com/en-us/azure/azure-monitor/app/worker-service))
-or `services.AddApplicationInsightsTelemetry()` (if you're developing
-an [ASP.Net Core application](https://docs.microsoft.com/en-us/azure/azure-monitor/app/asp-net-core)) during Startup
-in `ConfigureServices`.
-
-```csharp
-Log.Logger = new LoggerConfiguration()
-    .WriteTo.ApplicationInsights(
-        serviceProvider.GetRequiredService<TelemetryConfiguration>(),
-        TelemetryConverter.Traces)
-    .CreateLogger();
-```
-
-However, you probably want to setup your Logger as close to the entry point of your application as possible, so that any
-startup errors can be caught and properly logged. The problem is that now we're in a chicken-and-egg situation: we want
-to setup the logger early, but we need the `TelemetryConfiguration` which still haven't been added to our DI container.
-
-Luckily [from version 4.0.x of the `Serilog.Extensions.Hosting` we have the possibility to configure a bootstrap logger](https://nblumhardt.com/2020/10/bootstrap-logger/)
-to capture early errors, and then change it using DI-dependent services once they are configured.
+You probably want to set up your logger as close to the entry point of your application as possible, so that start-up
+errors are caught and logged.
+[`Serilog.Extensions.Hosting` can configure a bootstrap logger](https://nblumhardt.com/2020/10/bootstrap-logger/)
+to capture early errors, and then replace it once the host's configuration is available.
 
 ```csharp
 // dotnet add package Serilog.Extensions.Hosting
@@ -98,15 +103,13 @@ public static class Program
         Host.CreateDefaultBuilder(args)
             .UseSerilog((context, services, loggerConfiguration) => loggerConfiguration
                 .WriteTo.ApplicationInsights(
-                    services.GetRequiredService<TelemetryConfiguration>(),
+                    context.Configuration["ApplicationInsights:ConnectionString"],
                     TelemetryConverter.Traces))
             .ConfigureWebHostDefaults(webBuilder => { webBuilder.UseStartup<Startup>(); });
 }
 ```
 
 ### Configuring with `ReadFrom.Configuration()`
-
-Configuring in code, as shown above, is recommended because the existing `TelemetryClient` can be injected.
 
 The following configuration shows how to create an ApplicationInsights sink
 with [ReadFrom.Configuration(configuration)](https://github.com/serilog/serilog-settings-configuration).
@@ -152,9 +155,8 @@ By default, trace telemetry submits:
 
 - **rendered message** in trace's standard *message* property.
 - **severity** in trace's standard *severityLevel* property.
-- **timestamp** in trace's standard *timestamp* property.
-- **operation id** from `OperationId` property, or the `LogEvent.TraceId` property.
-- **operation parent id** from `ParentSpanId` property.
+- **operation id** from `OperationId` property, or the `LogEvent.TraceId` property (see [Including Operation Id](#including-operation-id)).
+- **operation parent id** from `ParentSpanId` property, or the `LogEvent.SpanId` property.
 - **operation name** from `OperationName` property.
 - **component version** from `Version` property.
 - **messageTemplate** in *customDimensions*.
@@ -164,9 +166,8 @@ Event telemetry submits:
 
 - **message template** as *event name*.
 - **renderedMessage** in *customDimensions*.
-- **timestamp** in event's standard *timestamp* property.
 - **operation id** from `OperationId` property, or the `LogEvent.TraceId` property.
-- **operation parent id** from `ParentSpanId` property.
+- **operation parent id** from `ParentSpanId` property, or the `LogEvent.SpanId` property.
 - **operation name** from `OperationName` property.
 - **component version** from `Version` property.
 - **custom log properties** as *customDimensions*.
@@ -175,9 +176,8 @@ Exception telemetry submits:
 
 - **exception** as standard AI exception.
 - **severity** in trace's standard *severityLevel* property.
-- **timestamp** in trace's standard *timestamp* property.
 - **operation id** from `OperationId` property, or the `LogEvent.TraceId` property.
-- **operation parent id** from `ParentSpanId` property.
+- **operation parent id** from `ParentSpanId` property, or the `LogEvent.SpanId` property.
 - **operation name** from `OperationName` property.
 - **component version** from `Version` property.
 - **custom log properties** as *customDimensions*.
@@ -242,6 +242,20 @@ Log.Logger = new LoggerConfiguration()
 
 private class CustomConverter : TraceTelemetryConverter
 {
+    // Application Insights 3 takes the operation id and parent id from the current Activity, so a converter
+    // chooses them here rather than on the telemetry's context.
+    public override bool TryGetTraceContext(LogEvent logEvent, out ActivityTraceId traceId, out ActivitySpanId spanId)
+    {
+        if (logEvent.Properties.TryGetValue("RequestTraceId", out var value))
+        {
+            traceId = ActivityTraceId.CreateFromString(value.ToString().Trim('"').AsSpan());
+            spanId = default;
+            return true;
+        }
+
+        return base.TryGetTraceContext(logEvent, out traceId, out spanId);
+    }
+
     public override IEnumerable<ITelemetry> Convert(LogEvent logEvent, IFormatProvider formatProvider)
     {
         // first create a default TraceTelemetry using the sink's default logic
@@ -253,21 +267,11 @@ private class CustomConverter : TraceTelemetryConverter
             {
                 telemetry.Context.User.Id = logEvent.Properties["UserId"].ToString();
             }
-            // post-process the telemetry's context to contain the operation id
-            if (logEvent.Properties.ContainsKey("OperationId"))
-            {
-                telemetry.Context.Operation.Id = logEvent.Properties["OperationId"].ToString();
-            }
-            // post-process the telemetry's context to contain the operation parent id
-            if (logEvent.Properties.ContainsKey("ParentSpanId"))
-            {
-                telemetry.Context.Operation.ParentId = logEvent.Properties["ParentSpanId"].ToString();
-            }
             // typecast to ISupportProperties so you can manipulate the properties as desired
             ISupportProperties propTelemetry = (ISupportProperties)telemetry;
 
             // find redundant properties
-            var removeProps = new[] { "UserId", "ParentSpanId", "OperationId" };
+            var removeProps = new[] { "UserId", "RequestTraceId" };
             removeProps = removeProps.Where(prop => propTelemetry.Properties.ContainsKey(prop)).ToArray();
 
             foreach (var prop in removeProps)
@@ -321,8 +325,10 @@ You can control when AI shall flush its messages, for example when your applicat
 // private TelemetryClient _telemetryClient;
 
 // ...
-var telemetryConfiguration = TelemetryConfiguration.CreateDefault();
-telemetryConfiguration.ConnectionString = "<your Application Insights connection string>";
+var telemetryConfiguration = new TelemetryConfiguration
+{
+    ConnectionString = "<your Application Insights connection string>"
+};
 
 _telemetryClient = new TelemetryClient(telemetryConfiguration);
 ```
@@ -356,10 +362,15 @@ System.Threading.Thread.Sleep(1000);
 
 Application Insight's operation id is set from the following sources in order of precedence:
 
-1. `OperationId` LogEvent property
+1. `OperationId` LogEvent property, when it is a W3C trace id (32 hexadecimal digits)
 2. `TraceId` LogEvent property
 
-This can be set like so:
+Application Insights 3 reads the operation id from the current `Activity`, so the sink makes this trace current while
+it tracks the event's telemetry, and restores the previous activity afterwards. The `ParentSpanId` property, when it is a
+W3C span id, likewise sets the span the telemetry belongs to. Override `TryGetTraceContext` on your converter to take
+the trace from elsewhere.
+
+The `OperationId` property can be set like so:
 
 ```csharp
 
@@ -388,16 +399,16 @@ The following `LogEvent` properties are mapped to Application Insights telemetry
 
 | LogEvent Property | Application Insights Telemetry | Notes |
 |-------------------|---------------------------------|-------|
-| `TraceId` | `Context.Operation.Id` | From TraceId captured in LogEvent |
-| `SpanId` | `Id` (for Request/Dependency telemetry) | From SpanId captured in LogEvent |
-| `ParentSpanId` | `Context.Operation.ParentId` | |
+| `TraceId` | operation id | From TraceId captured in LogEvent |
+| `SpanId` | parent id; `Id` for Request/Dependency telemetry | From SpanId captured in LogEvent |
+| `ParentSpanId` | parent id | Overrides SpanId when it is a W3C span id |
 | `OperationName` | `Context.Operation.Name` | |
-| `OperationId` | `Context.Operation.Id` | Overrides TraceId |
+| `OperationId` | operation id | Overrides TraceId when it is a W3C trace id |
 | `Version` | `Context.Component.Version` | |
 
 If present, `Baggage` is forwarded to Application Insights custom dimensions (`telemetry.Properties`).
 
-Precedence for `Context.Operation.Id`: `OperationId` property > `TraceId` property (when both `OperationId` and `TraceId` properties are absent).
+The operation id and parent id are applied through the current `Activity` (see [Including Operation Id](#including-operation-id)).
 
 ### Enriching from `Activity` (explicit opt-in)
 
@@ -441,9 +452,10 @@ the [original documentation](https://docs.microsoft.com/en-us/azure/azure-functi
 enable it.
 
 This sink can enrich AI messages, preserving *operation_Id* and other context information which is *already provided by
-functions runtime*. The easiest way to configure Serilog in this case is to use the injected **TelemetryClient** which
-should be automatically configured by the environment through the **APPLICATIONINSIGHTS_CONNECTION_STRING** appsetting.
-You can, for instance, initialise logging in the static constructor:
+functions runtime*, since the trace comes from `Activity.Current`. Give the sink the connection string from the
+**APPLICATIONINSIGHTS_CONNECTION_STRING** app setting. With Application Insights 3, do not use the injected
+`TelemetryClient` here: it writes traces through the `ILoggerFactory` this provider joins, so they would come back into
+Serilog (see [Version 6 and Application Insights 3](#version-6-and-application-insights-3)).
 
 ```csharp
 [assembly: FunctionsStartup(typeof(MyFunctions.Startup))]
@@ -457,7 +469,9 @@ namespace MyFunctions
             {
                 Log.Logger = new LoggerConfiguration()
                     .Enrich.FromLogContext()
-                    .WriteTo.ApplicationInsights(sp.GetRequiredService<TelemetryClient>(), TelemetryConverter.Traces)
+                    .WriteTo.ApplicationInsights(
+                        Environment.GetEnvironmentVariable("APPLICATIONINSIGHTS_CONNECTION_STRING"),
+                        TelemetryConverter.Traces)
                     .CreateLogger();
                 return new SerilogLoggerProvider(Log.Logger, true);
             });

@@ -53,11 +53,13 @@ public class FormattingTests : ApplicationInsightsTest
     [Fact]
     public void OperationId_from_logContext_is_included()
     {
-        using (LogContext.PushProperty("OperationId", "myId1"))
+        var operationId = Guid.NewGuid().ToString("N");
+        using (LogContext.PushProperty("OperationId", operationId))
         {
             Logger.Information("capture id?");
 
-            Assert.Equal("myId1", LastSubmittedTraceTelemetry.Context.Operation.Id);
+            Assert.Equal(operationId, LastTracked.TraceId?.ToHexString());
+            Assert.Null(System.Diagnostics.Activity.Current);
         }
     }
 

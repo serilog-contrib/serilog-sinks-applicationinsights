@@ -33,7 +33,10 @@ public static class LoggerConfigurationApplicationInsightsExtensions
     ///     using a custom <see cref="ITelemetry" /> converter / constructor.
     /// </summary>
     /// <param name="loggerConfiguration">The logger configuration.</param>
-    /// <param name="telemetryConfiguration">Required Application Insights configuration settings.</param>
+    /// <param name="telemetryConfiguration">
+    ///     The Application Insights configuration settings, usually the application's own. When null, the shared
+    ///     default from <see cref="TelemetryConfiguration.CreateDefault" /> is used.
+    /// </param>
     /// <param name="telemetryConverter">Required telemetry converter.</param>
     /// <param name="restrictedToMinimumLevel">The minimum log event level required in order to write an event to the sink.</param>
     /// <param name="levelSwitch">Logging level switch for this sink</param>
@@ -45,16 +48,16 @@ public static class LoggerConfigurationApplicationInsightsExtensions
         LogEventLevel restrictedToMinimumLevel = LevelAlias.Minimum,
         LoggingLevelSwitch levelSwitch = null)
     {
-#pragma warning disable CS0618
-        var client = new TelemetryClient(telemetryConfiguration ?? TelemetryConfiguration.Active);
-#pragma warning restore CS0618
+        var client = new TelemetryClient(telemetryConfiguration ?? TelemetryConfiguration.CreateDefault());
 
         return loggerConfiguration.ApplicationInsights(client, telemetryConverter, restrictedToMinimumLevel, levelSwitch);
     }
 
     /// <summary>
     ///     Adds a Serilog sink that writes <see cref="LogEvent">log events</see> to Microsoft Application Insights
-    ///     using the active <see cref="TelemetryConfiguration" />
+    ///     using the shared default <see cref="TelemetryConfiguration" /> from
+    ///     <see cref="TelemetryConfiguration.CreateDefault" />, which reads its connection string from the
+    ///     <c>APPLICATIONINSIGHTS_CONNECTION_STRING</c> environment variable unless one is set on it.
     /// </summary>
     /// <param name="loggerConfiguration">The logger configuration.</param>
     /// <param name="telemetryConverter">Required telemetry converter.</param>
@@ -67,9 +70,7 @@ public static class LoggerConfigurationApplicationInsightsExtensions
         LogEventLevel restrictedToMinimumLevel = LevelAlias.Minimum,
         LoggingLevelSwitch levelSwitch = null)
     {
-#pragma warning disable CS0618
-        var client = new TelemetryClient(TelemetryConfiguration.Active);
-#pragma warning restore CS0618
+        var client = new TelemetryClient(TelemetryConfiguration.CreateDefault());
 
         return loggerConfiguration.ApplicationInsights(client, telemetryConverter, restrictedToMinimumLevel, levelSwitch);
     }
@@ -112,12 +113,11 @@ public static class LoggerConfigurationApplicationInsightsExtensions
         LogEventLevel restrictedToMinimumLevel = LevelAlias.Minimum,
         LoggingLevelSwitch levelSwitch = null)
     {
-        var config = TelemetryConfiguration.CreateDefault();
-
-        if (!string.IsNullOrWhiteSpace(connectionString))
-        {
-            config.ConnectionString = connectionString;
-        }
+        // CreateDefault() returns a configuration shared by the whole process, so the sink gets its own when it has
+        // a connection string of its own.
+        var config = string.IsNullOrWhiteSpace(connectionString)
+            ? TelemetryConfiguration.CreateDefault()
+            : new TelemetryConfiguration { ConnectionString = connectionString };
 
         var client = new TelemetryClient(config);
 
