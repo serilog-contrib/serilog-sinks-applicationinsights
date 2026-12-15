@@ -104,11 +104,14 @@ public class ApplicationInsightsSink : ILogEventSink, IDisposable
             // if 'null' is returned (& we therefore there's nothing to track), the logEvent is basically skipped
             if (telemetries != null)
             {
-                using var traceScope = TraceContextScope.Enter(GetTraceContext(logEvent));
-
-                foreach (var telemetry in telemetries)
-                    if (telemetry != null)
-                        TrackTelemetry(telemetry);
+                // Application Insights 3 reads the operation id and parent id from Activity.Current, so the log
+                // event's trace is current while its telemetry is tracked; disposing restores the previous activity.
+                using (TraceContextScope.Enter(GetTraceContext(logEvent)))
+                {
+                    foreach (var telemetry in telemetries)
+                        if (telemetry != null)
+                            TrackTelemetry(telemetry);
+                }
             }
         }
         catch (TargetInvocationException targetInvocationException)
